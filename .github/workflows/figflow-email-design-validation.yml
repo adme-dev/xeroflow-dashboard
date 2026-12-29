@@ -39,12 +39,18 @@ concurrency:
 jobs:
   validate:
     name: Email design ${{ matrix.gate }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        gate: [worker, postgres, typecheck]
+        include:
+          - gate: worker
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - gate: postgres
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - gate: typecheck
+            runner: blacksmith-2vcpu-ubuntu-2404
     env:
       WRANGLER_SEND_METRICS: 'false'
     steps:
