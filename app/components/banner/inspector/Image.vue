@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { BannerAsset } from '~/types/banner-studio'
 import { bannerImageCropCss, type BannerImageCrop } from '~~/shared/bannerImageCrop'
+import DropShadow from './DropShadow.vue'
 
 const { state, selectedLayer, updateLayer, activeFormat } = useBannerStudio()
 const { pauseTimeline } = useBannerTimeline()
@@ -55,6 +56,7 @@ function fillCanvas() {
   if (disabled.value || !activeFormat.value) return
   updateLayer(selectedLayer.value!.id, { x: 0, y: 0, w: activeFormat.value.w, h: activeFormat.value.h, zIndex: 1, fit: 'cover', imageCrop: undefined })
 }
+
 </script>
 
 <template>
@@ -132,6 +134,7 @@ function fillCanvas() {
         @update:model-value="value => updateLayer(selectedLayer!.id, { borderRadius: Math.max(0, Number(value) || 0) })"
       />
     </UFormField>
+    <DropShadow :model-value="selectedLayer.imageDropShadow" :disabled="disabled" @update:model-value="shadow => updateLayer(selectedLayer!.id, { imageDropShadow: shadow })" />
     <UButton
       label="Fill canvas"
       icon="i-lucide-maximize"

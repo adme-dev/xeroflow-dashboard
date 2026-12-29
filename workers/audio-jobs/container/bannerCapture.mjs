@@ -16,6 +16,41 @@ import { downloadBannerAudio } from './bannerAudioDownload.mjs'
 const MAX_FRAMES = 1800
 const execFileAsync = promisify(execFile)
 
+const allowedJpegResources = [
+  /^https:\/\/app\.xeroflow\.io\/api\/public\/banner-assets\/v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/,
+  /^https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/gsap\/3\.12\.2\/(gsap|CustomEase|MotionPathPlugin)\.min\.js$/,
+  /^https:\/\/fonts\.googleapis\.com\/css2\?/,
+  /^https:\/\/fonts\.gstatic\.com\//
+]
+
+export async function captureBannerJpeg(browser, { html, width, height, time, quality }) {
+  const page = await browser.newPage()
+  await page.setViewport({ width, height, deviceScaleFactor: 1 })
+  await page.setRequestInterception(true)
+  page.on('request', (request) => {
+    const url = request.url()
+    const type = request.resourceType()
+    const inlineImage = type === 'image' && /^data:image\//i.test(url)
+    const inlineMedia = type === 'media' && /^(?:blob:|data:video\/)/i.test(url)
+    return inlineImage || inlineMedia || allowedJpegResources.some(pattern => pattern.test(url))
+      ? request.continue()
+      : request.abort()
+  })
+  await page.setContent(html, { waitUntil: 'domcontentloaded', timeout: 12000 })
+  const { mode } = await resolveFrameRuntime(page, 5)
+  if (mode !== 'runtime') throw new Error('Banner JPEG requires the frame runtime')
+  await page.evaluate((target) => {
+    window.__engagrFrame.seek(0)
+    window.__engagrFrame.seek(target)
+  }, time)
+  await waitForBannerAssets(page, 12000, { visibleVideosOnly: true })
+  // A buffered replacement can reset currentTime; replay the timeline update
+  // after media is ready so we still capture the requested point in the clip.
+  await page.evaluate(() => window.__engagrFrame.seek(0))
+  await seekFrameRuntime(page, mode, time)
+  return page.screenshot({ type: 'jpeg', quality })
+}
+
 export async function probeVideoSoundtrack(path) {
   const { stdout } = await execFileAsync('ffprobe', [
     '-v', 'error', '-max_alloc', '67108864',
@@ -52,9 +87,11 @@ export async function captureBannerMp4({ html, width, height, fps, crf, quality 
     await page.setViewport({ width: vpW, height: vpH, deviceScaleFactor: 1 })
 
     // DOM content waits for the blocking GSAP script. Streaming video can keep
-    // networkidle0 from ever firing, so check actual render assets separately.
+    // networkidle0 from ever firing. Later clips can continue buffering while
+    // earlier frames render. seekFrameRuntime still waits before painting any
+    // frame that shows one of those clips.
     await page.setContent(html, { waitUntil: 'domcontentloaded', timeout: 15000 })
-    await waitForBannerAssets(page)
+    await waitForBannerAssets(page, 30000, { visibleVideosOnly: true })
 
     const runtime = await resolveFrameRuntime(page, 5)
     let duration = runtime.duration

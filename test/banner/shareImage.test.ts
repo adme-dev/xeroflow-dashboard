@@ -1,10 +1,11 @@
 import { gsap } from 'gsap'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ load: vi.fn(), limit: vi.fn(), get: vi.fn(), put: vi.fn(), screenshot: vi.fn() }))
+const mocks = vi.hoisted(() => ({ load: vi.fn(), limit: vi.fn(), get: vi.fn(), put: vi.fn(), screenshot: vi.fn(), launch: vi.fn() }))
 vi.mock('h3', async importOriginal => ({ ...await importOriginal<typeof import('h3')>(), getQuery: (event: { query?: object }) => event.query || {} }))
 vi.mock('~~/server/utils/banner/publicShare', () => ({ loadPublicBannerShare: mocks.load }))
 vi.mock('~~/server/utils/rateLimit', () => ({ enforceRateLimit: mocks.limit }))
+vi.mock('@cloudflare/puppeteer', () => ({ default: { launch: mocks.launch } }))
 vi.stubGlobal('createError', (options: object) => Object.assign(new Error(), options))
 const { bannerShareImage } = await import('~~/server/utils/banner/shareImage')
 const { SHARE_IMAGE_REQUESTS } = await import('~~/shared/bannerShareCapture')
@@ -197,6 +198,40 @@ it('keeps the saved timeline but only loads media needed for the exported slide'
   expect(html).toContain('window.__engagrFrame.seek(3)')
 })
 
+it.each([false, true])('waits for a decoded JPEG frame and closes the browser when decoding fails (%s)', async (mediaError) => {
+  const page = {
+    setViewport: vi.fn(), setRequestInterception: vi.fn(), on: vi.fn(), setContent: vi.fn(),
+    addScriptTag: vi.fn(), waitForSelector: vi.fn(), $: vi.fn().mockResolvedValue(mediaError ? {} : null), evaluate: vi.fn().mockResolvedValue({}),
+    screenshot: vi.fn().mockResolvedValue(new Uint8Array([255, 216, 255]))
+  }
+  const browser = { newPage: vi.fn().mockResolvedValue(page), close: vi.fn() }
+  mocks.launch.mockResolvedValueOnce(browser)
+
+  const response = await renderer.fetch(new Request('https://banner-share-images/export-slide', {
+    method: 'POST',
+    body: JSON.stringify({ html: '<video></video>', width: 1080, height: 1920, time: 3.25, quality: 90 })
+  }), { BROWSER: { quickAction: mocks.screenshot } })
+
+  expect(response.status).toBe(mediaError ? 503 : 200)
+  expect(page.addScriptTag.mock.calls[0]?.[0].content).toContain('window.__engagrFrame.seek(3.25)')
+  expect(page.waitForSelector).toHaveBeenCalledWith('[data-share-image-ready], [data-share-image-error]', { timeout: 15000 })
+  expect(mocks.screenshot).not.toHaveBeenCalled()
+  expect(browser.close).toHaveBeenCalledOnce()
+  if (mediaError) expect(page.screenshot).not.toHaveBeenCalled()
+  else expect(page.screenshot).toHaveBeenCalledWith({ type: 'jpeg', quality: 90 })
+})
+
+it('routes video JPEGs to the private media renderer without changing the requested frame', async () => {
+  const input = { html: '<video></video>', width: 1080, height: 1920, time: 3.25, quality: 90 }
+  const capture = vi.fn().mockResolvedValue(new Response(new Uint8Array([255, 216, 255]), { headers: { 'content-type': 'image/jpeg' } }))
+  const response = await renderer.fetch(new Request('https://banner-share-images/export-slide', {
+    method: 'POST', body: JSON.stringify(input)
+  }), { BROWSER: { quickAction: mocks.screenshot }, BANNER_JPEG: { fetch: capture } as never })
+  expect(response.headers.get('content-type')).toBe('image/jpeg')
+  expect(capture).toHaveBeenCalledWith('https://audio-jobs/render-banner-jpeg', expect.objectContaining({ body: JSON.stringify(input) }))
+  expect(mocks.launch).not.toHaveBeenCalled()
+})
+
 it('plans separately named JPEGs for selected slides in all three PMax sizes', async () => {
   const { planSlideDownloads } = await import('../../app/utils/banner-slide-downloads')
   const sizes = ['custom_1200x628', 'custom_1200x1200', 'custom_1200x1500']
@@ -204,6 +239,44 @@ it('plans separately named JPEGs for selected slides in all three PMax sizes', a
   const files = planSlideDownloads(boards, sizes, new Set([0, 1, 2, 3, 4, 5]))
   expect(new Set(files.map(file => file.folder + '/' + file.name)).size).toBe(18)
   expect(planSlideDownloads(boards, sizes.slice(-1), new Set([4]))).toEqual([{ key: sizes[2], index: 4, folder: '1200x1500', name: 'Slide-5.jpg' }])
+})
+
+it('uses the project and dimensions for a single JPEG inside each layout archive', async () => {
+  const { nameSingleSlideDownloads, planSlideDownloads } = await import('../../app/utils/banner-slide-downloads')
+  const sizes = ['custom_1080x1920', 'custom_1200x1200']
+  const boards = Object.fromEntries(sizes.map(size => [size, { layers: [], slides: [{ id: 'a', duration: 2 }, { id: 'b', duration: 3 }] }]))
+  const oneSlide = nameSingleSlideDownloads(planSlideDownloads(boards, sizes, new Set([0])), 'Mornington Nissan')
+  expect(oneSlide.map(file => file.name)).toEqual(['Mornington Nissan-1080x1920-Slide-1.jpg', 'Mornington Nissan-1200x1200-Slide-1.jpg'])
+  const twoSlides = planSlideDownloads(boards, sizes, new Set([0, 1]))
+  expect(nameSingleSlideDownloads(twoSlides, 'Mornington Nissan')).toEqual(twoSlides)
+})
+
+it('exports each 600 × 600 layout with its own artwork, cache key and download name', async () => {
+  const { nameSingleSlideDownloads, planSlideDownloads } = await import('../../app/utils/banner-slide-downloads')
+  const keys = ['custom_600x600', 'custom_600x600__v2']
+  const canvasData = Object.fromEntries(keys.map((key, index) => [key, {
+    layers: [{ id: index + 1, type: 'text', text: index ? 'Second offer only' : 'First offer only', x: 10, y: 10, w: 300, h: 60, fontSize: 36 }],
+    slides: [{ id: 'slide', name: 'Slide', duration: 2 }]
+  }]))
+  mocks.load.mockResolvedValue({ project: { id: 'project', canvasData }, fonts: [] })
+
+  const names = []
+  for (const key of keys) {
+    const [file] = nameSingleSlideDownloads(planSlideDownloads(canvasData as never, [key], new Set([0])), 'Offers')
+    names.push(file!.name)
+    const response = await bannerShareImage({ ...event, query: { formatKey: file!.key } } as never, mocks.load, false, { index: 0, quality: 90, scale: 1 })
+    expect(response.headers.get('content-type')).toBe('image/jpeg')
+  }
+  expect(names).toEqual(['Offers-600x600-Slide-1.jpg', 'Offers-600x600-Variant-2-Slide-1.jpg'])
+  for (const [, options] of mocks.screenshot.mock.calls) {
+    expect(options.viewport).toMatchObject({ width: 600, height: 600 })
+  }
+  const [first, second] = mocks.screenshot.mock.calls.map(([, options]) => options.html)
+  expect(first).toContain('First offer only')
+  expect(first).not.toContain('Second offer only')
+  expect(second).toContain('Second offer only')
+  expect(second).not.toContain('First offer only')
+  expect(new Set(mocks.put.mock.calls.map(([key]) => key)).size).toBe(2)
 })
 
 it('exports the chosen JPEG timestamp and caches it separately from the slide midpoint', async () => {

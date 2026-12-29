@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import JSZip from 'jszip'
-import { planSlideDownloads } from '~/utils/banner-slide-downloads'
+import { bannerExportSizeName, nameSingleSlideDownloads, planSlideDownloads } from '~/utils/banner-slide-downloads'
 import { resolveSlides, slideAtTime, slidePoster } from '~/utils/banner-slides'
 import { apiErrorDescription, apiErrorStatus } from '~/utils/apiError'
 import { FORMATS, PLATFORM_META, resolveBannerFormat } from '~/utils/banner-constants'
@@ -188,7 +188,7 @@ function exportCurrent() {
   }
   const html = buildExportHTML(state.activeKey, activeLayers.value)
   const fmt = FORMATS[state.activeKey]
-  downloadHTML(html, `${state.project?.name || 'banner'}_${fmt.w}x${fmt.h}.html`)
+  downloadHTML(html, `${state.project?.name || 'banner'}_${bannerExportSizeName(state.activeKey)}.html`)
   toast.add({ title: 'Exported', description: `${fmt.w}x${fmt.h} exported as HTML`, color: 'success' })
 }
 
@@ -209,7 +209,7 @@ async function exportZip() {
       if (!fmt) continue
       const layers = getScaledLayers(key)
       const html = buildExportHTML(key, layers)
-      zip.file(`${projectName}_${fmt.w}x${fmt.h}.html`, html)
+      zip.file(`${projectName}_${bannerExportSizeName(key)}.html`, html)
       exportProgress.value = Math.round(((i + 1) / keys.length) * 100)
     }
 
@@ -227,9 +227,9 @@ async function exportZip() {
 }
 
 async function downloadJpegSlides(projectId: string) {
-  const files = jpegFiles.value
-  if (!files.length) throw new Error('Choose at least one slide and size.')
   const projectName = (state.project?.name || 'Banner').replace(/[^\p{L}\p{N} ._-]+/gu, '-')
+  const files = nameSingleSlideDownloads(jpegFiles.value, projectName)
+  if (!files.length) throw new Error('Choose at least one slide and size.')
   const scale = imageQuality.value
   const quality = jpgQuality.value
   const timestamp = chooseJpegTime.value ? Number(jpegTimestamp.value) : undefined
@@ -250,7 +250,7 @@ async function downloadJpegSlides(projectId: string) {
       throw new Error(`Could not render ${label}. ${detail}`)
     })
     if (blob.type !== 'image/jpeg' || !blob.size) throw new Error(`Could not download ${label}. The renderer returned an empty or invalid JPEG.`)
-    if (files.length === 1) downloadBlob(blob, `${projectName}-${file.folder}-${file.name}`)
+    if (files.length === 1) downloadBlob(blob, file.name)
     else {
       const archive = archives.get(file.folder) ?? new JSZip()
       archive.file(file.name, await blob.arrayBuffer())
@@ -323,8 +323,7 @@ async function exportImages() {
       const ext = 'png'
 
       for (const result of results) {
-        const fmt = FORMATS[result.formatKey]
-        const filename = `${projectName}_${fmt?.w || 0}x${fmt?.h || 0}.${ext}`
+        const filename = `${projectName}_${bannerExportSizeName(result.formatKey)}.${ext}`
         // Fetch the image blob
         const response = await fetch(result.url)
         const blob = await response.blob()
@@ -380,7 +379,7 @@ async function exportGifs() {
         method: 'POST', body: { projectId, formats: [{ key }], fps }, responseType: 'blob', retry: 0
       })
       if (blob.type !== 'image/gif' || await blob.slice(0, 6).text() !== 'GIF89a') throw new Error('The renderer returned an invalid GIF.')
-      const filename = `${name}_${fmt.w}x${fmt.h}`
+      const filename = `${name}_${bannerExportSizeName(key)}`
       if (keys.length === 1) downloadBlob(blob, filename + '.gif')
       else archive.file((archive.file(filename + '.gif') ? filename + '_' + key : filename) + '.gif', await blob.arrayBuffer())
       exportProgress.value = Math.round(95 * (index + 1) / keys.length)
@@ -415,6 +414,20 @@ async function exportVideos() {
   const socialSuggestion = snapshotBannerSocialSuggestion(props.socialSuggestion)
 
   try {
+    if (state.isDirty || state.isSaving) {
+      try {
+        await saveProject()
+      } catch (error) {
+        toast.add({ title: 'Could not save before exporting', description: apiErrorDescription(error, 'Keep this editor open and retry Save before exporting.'), color: 'error' })
+        return
+      }
+      if (state.project?.id !== projectId) return
+      if (state.isDirty) {
+        toast.add({ title: 'Changes still need saving', description: 'Save the latest edits before exporting.', color: 'warning' })
+        return
+      }
+    }
+
     const formats = keys.map((key) => {
       const fmt = resolveBannerFormat(key)
       if (!fmt) throw new Error(`Unknown canvas size: ${key}. Add a supported size before exporting.`)

@@ -55,7 +55,7 @@ jobs:
 
     strategy:
       matrix:
-        os: [ubuntu-latest]
+        os: [blacksmith-4vcpu-ubuntu-2404]
         node: [24.18.0]
 
     services:
@@ -174,7 +174,7 @@ jobs:
       - name: DriveAgent bridge PostgreSQL transactions
         run: |
           psql postgresql://page_studio_test@127.0.0.1:5432/page_studio_checkpoint_cas_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE driveagent_bridge_test'
-          pnpm exec vitest run test/integration/driveagentBridge.database.test.ts test/ai/driveagentBridge.test.ts
+          pnpm exec vitest run test/integration/driveagentBridge.database.test.ts test/integration/northernKiaAttributionRepair.database.test.ts test/integration/agencyCampaignCsvParity.database.test.ts test/ai/driveagentBridge.test.ts
         env:
           DRIVEAGENT_BRIDGE_TEST_DATABASE_URL: postgresql://page_studio_test@127.0.0.1:5432/driveagent_bridge_test
 
@@ -417,7 +417,7 @@ jobs:
   # pinned by registry digest and tied to this context by scripts/check-render-image.mjs.
   # Only runs when media code changes, and always on main.
   media-render:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - name: Checkout

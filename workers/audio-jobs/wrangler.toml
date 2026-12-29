@@ -78,7 +78,7 @@ dead_letter_queue = "banner-render-dlq"
 name = "audio-render"
 class_name = "RenderContainer"
 # Qualify once, deploy exactly those bytes; do not rebuild at deployment time.
-image = "registry.cloudflare.com/a5b299b3ad15c1b5b895dc66f9357b17/xeroflow-render@sha256:114978716fa8cc8f53456784f1f6990541c8e4a4d7ceec37f8e136aabf8192bb"
+image = "registry.cloudflare.com/a5b299b3ad15c1b5b895dc66f9357b17/xeroflow-render@sha256:438894426a444a1d8bbee8171b44db8be215f1f43f24a99a7b3abb4488759c52"
 max_instances = 6
 # Shared render service qualified on four CPUs with the bounded split portrait pilot.
 # The qualification guard admits the image and instance class together.
