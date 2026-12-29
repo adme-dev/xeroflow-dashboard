@@ -55,7 +55,7 @@ jobs:
 
     strategy:
       matrix:
-        os: [ubuntu-latest]
+        os: [blacksmith-4vcpu-ubuntu-2404]
         node: [24.18.0]
 
     services:
@@ -417,7 +417,7 @@ jobs:
   # pinned by registry digest and tied to this context by scripts/check-render-image.mjs.
   # Only runs when media code changes, and always on main.
   media-render:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - name: Checkout
