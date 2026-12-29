@@ -52,8 +52,25 @@ WITH authorised AS (
   FROM qualified q JOIN leads l ON l.client_id = $1 AND l.id = q.lead_id AND l.deleted_at IS NULL
   JOIN periods p ON (q.first_at AT TIME ZONE $3)::date BETWEEN p.first_day AND p.last_day
   WHERE ${PORTAL_VISIBLE_LEADS_EXISTS}
+), unlinked_qualifications AS (
+  -- CRM stage moves can qualify an opportunity without an identifiable enquiry.
+  SELECT DISTINCT p.period
+  FROM authorised a JOIN lead_status_events e ON e.client_id = a.id
+  JOIN periods p ON e.occurred_at >= (p.first_day::timestamp AT TIME ZONE $3)
+    AND e.occurred_at < ((p.last_day + 1)::timestamp AT TIME ZONE $3)
+  WHERE e.authority_decision = 'accepted' AND e.canonical_event_name = 'lead_qualified' AND e.lead_id IS NULL
 ), campaign_rows AS (
-  SELECT w.period AS week, ms.id, ms.period, ms.campaign_id, ms.synced_at, sc.id AS connection_id, sc.account_id,
+  SELECT w.period AS week, ms.id, ms.period, ms.campaign_id, ms.synced_at,
+    sc.id AS connection_id, sc.account_id,
+    -- Monthly sync can succeed even if the daily sync fails. Reconcile the
+    -- totals before treating missing days for a paused campaign as zero.
+    CASE WHEN upper(ms.campaign_status) = 'PAUSED'
+      AND ms.synced_at >= ((w.last_day + 1)::timestamp AT TIME ZONE $3) THEN (
+        SELECT coalesce(bool_and(coalesce(d.spend >= 0 AND d.conversions >= 0, false)), true)
+          AND coalesce(sum(d.spend), 0) = ms.actual_spend
+          AND coalesce(sum(d.conversions), 0) = ms.conversions
+        FROM daily_spend d WHERE d.media_spend_id = ms.id AND to_char(d.spend_date, 'YYYY-MM') = ms.period
+      ) ELSE false END AS paused_reconciled,
     upper(trim(coalesce(sc.metadata->>'currencyCode', sc.metadata->>'currency', sc.metadata->>'currency_code'))) AS currency,
     coalesce(nullif(sc.metadata->>'timeZone', ''), nullif(sc.metadata->>'timezone', ''),
       nullif(sc.metadata->>'time_zone', ''), calls.timezone) AS timezone
@@ -67,58 +84,70 @@ WITH authorised AS (
     HAVING count(DISTINCT c.customer_timezone) = 1
   ) calls ON true
   WHERE ms.platform = 'google_ads' AND ms.campaign_id ~ '^[0-9]+$'
-), unique_campaigns AS (
+), campaigns AS (
   SELECT week, campaign_id, min(account_id) AS account_id,
+    count(DISTINCT connection_id) AS connections,
     CASE WHEN count(DISTINCT currency) = 1 AND bool_and(coalesce(currency ~ '^[A-Z]{3}$', false))
       THEN min(currency) END AS currency,
-    bool_and(coalesce(timezone = $3, false)) AS aligned
+    bool_and(coalesce(timezone = $3, false)) AS aligned,
+    bool_and(coalesce(paused_reconciled, false)) AS paused_reconciled
   FROM campaign_rows
   GROUP BY week, campaign_id
-  HAVING count(DISTINCT connection_id) = 1
+), unique_campaigns AS (
+  SELECT * FROM campaigns WHERE connections = 1
 ), matched AS (
   SELECT l.period, l.id, c.campaign_id
   FROM scoped_crm l JOIN unique_campaigns c ON c.week = l.period AND c.campaign_id = l.campaign_id
-), campaign_scope AS (
-  SELECT c.* FROM unique_campaigns c
-  WHERE EXISTS (SELECT 1 FROM matched m WHERE m.period = c.week AND m.campaign_id = c.campaign_id)
-    OR NOT EXISTS (SELECT 1 FROM matched m WHERE m.period = c.week)
 ), campaign_days AS (
   SELECT s.week, s.campaign_id, ds.spend_date, sum(ds.spend) AS spend,
     sum(ds.conversions) AS conversions, count(*) AS rows_on_day,
     bool_and(coalesce(r.synced_at >= ((ds.spend_date + 1)::timestamp AT TIME ZONE $3), false)) AS closed_day
-  FROM campaign_scope s JOIN campaign_rows r ON r.week = s.week AND r.campaign_id = s.campaign_id
+  FROM unique_campaigns s JOIN campaign_rows r ON r.week = s.week AND r.campaign_id = s.campaign_id
   JOIN periods p ON p.period = s.week
   JOIN daily_spend ds ON ds.media_spend_id = r.id AND to_char(ds.spend_date, 'YYYY-MM') = r.period
     AND ds.spend_date BETWEEN p.first_day AND p.last_day
   WHERE s.aligned
   GROUP BY s.week, s.campaign_id, ds.spend_date
-), spend_by_campaign AS (
+), campaign_coverage AS (
   SELECT s.week, s.account_id, s.campaign_id, s.currency,
     count(d.spend_date) AS observed_days,
-    count(d.spend_date) = 7 AND bool_and(d.rows_on_day = 1 AND d.closed_day AND d.spend >= 0) AS complete,
+    -- A paused campaign synced after week close may have no daily rows.
+    s.aligned AND s.paused_reconciled AND count(d.spend_date) = 0 AS paused_without_days,
+    count(d.spend_date) = 7 AND bool_and(d.rows_on_day = 1 AND d.closed_day AND d.spend >= 0) AS complete_days,
     CASE WHEN bool_and(d.rows_on_day = 1 AND d.spend >= 0) THEN sum(d.spend) END AS spend,
     CASE WHEN bool_and(d.rows_on_day = 1 AND d.conversions >= 0 AND d.conversions IS NOT NULL)
       THEN sum(d.conversions) END AS conversions
-  FROM campaign_scope s LEFT JOIN campaign_days d USING (week, campaign_id)
-  GROUP BY s.week, s.account_id, s.campaign_id, s.currency
+  FROM unique_campaigns s LEFT JOIN campaign_days d USING (week, campaign_id)
+  GROUP BY s.week, s.account_id, s.campaign_id, s.currency, s.aligned, s.paused_reconciled
+), spend_by_campaign AS (
+  SELECT week, account_id, campaign_id, currency, observed_days, complete_days OR paused_without_days AS complete,
+    CASE WHEN paused_without_days THEN 0 ELSE spend END AS spend,
+    CASE WHEN paused_without_days THEN 0 ELSE conversions END AS conversions
+  FROM campaign_coverage
 ), google AS (
   SELECT week, string_agg(account_id || '/' || campaign_id, ',' ORDER BY account_id, campaign_id) AS scope,
     CASE WHEN count(currency) = count(*) AND count(DISTINCT currency) = 1 THEN min(currency) END AS currency,
-    bool_and(complete) AS complete, sum(observed_days)::int AS observed_days,
+    bool_and(complete) AND NOT EXISTS (
+      SELECT 1 FROM campaigns c WHERE c.week = s.week AND c.connections > 1
+    ) AS complete,
+    sum(observed_days)::int AS observed_days,
     CASE WHEN bool_and(observed_days = 0 OR spend IS NOT NULL) THEN sum(spend)::float8 END AS spend,
     CASE WHEN bool_and(observed_days = 0 OR conversions IS NOT NULL) THEN sum(conversions)::float8 END AS conversions
-  FROM spend_by_campaign GROUP BY week
+  FROM spend_by_campaign s GROUP BY week
 )
 SELECT p.period, (SELECT count(*)::int FROM scoped_crm l WHERE l.period = p.period) AS count,
-  coalesce(c.since <= (p.first_day::timestamp AT TIME ZONE $3), false) AS crm_complete,
+  u.period IS NOT NULL AS has_unlinked_qualification,
+  u.period IS NULL AND coalesce(c.since <= (p.first_day::timestamp AT TIME ZONE $3), false) AS crm_complete,
   (SELECT count(*)::int FROM matched m WHERE m.period = p.period) AS matched,
   g.scope, g.currency, g.complete, g.observed_days, g.spend, g.conversions
 FROM authorised a CROSS JOIN periods p CROSS JOIN coverage c LEFT JOIN google g ON g.week = p.period
+LEFT JOIN unlinked_qualifications u ON u.period = p.period
 `
 
 interface EvidenceRow {
   period: 'current' | 'previous'
   count: number
+  has_unlinked_qualification: boolean
   crm_complete: boolean
   matched: number
   scope: string | null
@@ -132,12 +161,12 @@ interface EvidenceRow {
 async function projectPeriod(range: Range, row?: EvidenceRow) {
   const crm = row?.crm_complete
     ? { status: 'complete' as const, count: row.count }
-    : row?.count ? { status: 'partial' as const, count: row.count } : unavailable
+    : row && (row.count || row.has_unlinked_qualification) ? { status: 'partial' as const, count: row.count } : unavailable
   if (!row?.scope) return { ...range, crm, googleAds: null, attribution: unavailable }
 
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(row.scope))
   const campaignScopeId = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
-  const googleAds = row.observed_days && row.currency
+  const googleAds = (row.observed_days || row.complete) && row.currency
     ? {
         status: row.complete ? 'complete' as const : 'partial' as const,
         spend: row.spend,

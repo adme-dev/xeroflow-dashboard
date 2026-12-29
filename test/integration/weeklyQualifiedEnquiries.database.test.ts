@@ -1,5 +1,5 @@
 import pg from 'pg'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getWeeklyQualifiedEnquiries } from '~~/server/utils/reporting/weeklyQualifiedEnquiries'
 
 const db = vi.hoisted(() => ({ queryRowsFresh: vi.fn() }))
@@ -22,12 +22,13 @@ it('returns both complete local week ranges without reading restricted evidence'
 })
 
 const socket = process.env.WEEKLY_REPORT_TEST_PG_SOCKET
-const integration = socket ? describe : describe.skip
+const connectionString = process.env.WEEKLY_REPORT_TEST_DATABASE_URL
+const integration = connectionString || socket ? describe : describe.skip
 
 integration('weekly qualified enquiries against PostgreSQL', () => {
   let conn: pg.Client
   beforeAll(async () => {
-    conn = new pg.Client({ host: socket, port: 54193, database: 'postgres' })
+    conn = new pg.Client(connectionString ? { connectionString } : { host: socket, port: 54193, database: 'postgres' })
     await conn.connect()
     db.queryRowsFresh.mockImplementation(async (sql: string, params: unknown[]) => (await conn.query(sql, params)).rows)
     await conn.query(`
@@ -36,12 +37,12 @@ integration('weekly qualified enquiries against PostgreSQL', () => {
       CREATE TEMP TABLE client_measurement_profiles (id int, client_id uuid, outcome_authority text, updated_at timestamptz);
       CREATE TEMP TABLE measurement_lifecycle_mappings (client_id uuid, profile_id int, is_active boolean, canonical_event_name text, updated_at timestamptz);
       CREATE TEMP TABLE leads (id int, client_id uuid, deleted_at timestamptz, source text, campaign_id text, is_test boolean, form_id text);
-      CREATE TEMP TABLE lead_status_events (lead_id int, client_id uuid, authority_decision text, canonical_event_name text, occurred_at timestamptz);
+      CREATE TEMP TABLE lead_status_events (lead_id int, client_id uuid, authority_decision text, canonical_event_name text, occurred_at timestamptz, opportunity_id int);
       CREATE TEMP TABLE lead_form_rules (id int, source text, form_id text, client_id uuid, enabled boolean);
       CREATE TEMP TABLE lead_rule_destinations (rule_id int, destination_type text, enabled boolean);
       CREATE TEMP TABLE social_connections (id int, client_id uuid, account_id text, platform text, status text, attribution_hold boolean, metadata jsonb);
       CREATE TEMP TABLE ad_account_client_map (connection_id int, xero_client_name text, xero_client_code text, campaign_id text, campaign_name_pattern text);
-      CREATE TEMP TABLE media_spend (id int, client_id uuid, connection_id int, campaign_id text, campaign_name text, platform text, period text, synced_at timestamptz);
+      CREATE TEMP TABLE media_spend (id int, client_id uuid, connection_id int, campaign_id text, campaign_name text, platform text, period text, synced_at timestamptz, campaign_status text, actual_spend numeric, conversions numeric);
       CREATE TEMP TABLE daily_spend (media_spend_id int, spend_date date, spend numeric, conversions numeric);
       CREATE TEMP TABLE google_ads_calls (client_id uuid, connection_id int, customer_id text, customer_timezone text);
 
@@ -74,28 +75,34 @@ integration('weekly qualified enquiries against PostgreSQL', () => {
         (1, '${dealer}', '100', 'google', 'active', false, '{"currencyCode":"AUD"}'),
         (2, '${neighbour}', '200', 'google', 'active', false, '{"currencyCode":"NZD","timeZone":"Australia/Melbourne"}');
       INSERT INTO google_ads_calls VALUES ('${dealer}', 1, '100', '${timezone}');
-      INSERT INTO media_spend VALUES
+      INSERT INTO media_spend (id, client_id, connection_id, campaign_id, campaign_name, platform, period, synced_at) VALUES
         (1, '${dealer}', 1, '10', 'Scoped campaign', 'google_ads', '2025-10', '2025-10-15Z'),
         (2, '${dealer}', 1, '10', 'Scoped campaign', 'google_ads', '2025-09', '2025-10-15Z'),
         (3, '${dealer}', 1, '20', 'Unmatched campaign', 'google_ads', '2025-10', '2025-10-15Z'),
-        (4, '${neighbour}', 2, '10', 'Other dealer campaign', 'google_ads', '2025-10', '2025-10-15Z');
+        (4, '${neighbour}', 2, '10', 'Other dealer campaign', 'google_ads', '2025-10', '2025-10-15Z'),
+        (5, '${dealer}', 1, '20', 'Unmatched campaign', 'google_ads', '2025-09', '2025-10-15Z');
       INSERT INTO daily_spend SELECT 1, d::date, 10, 0.5 FROM generate_series('2025-10-01'::date, '2025-10-12'::date, interval '1 day') d;
       INSERT INTO daily_spend SELECT 2, d::date, 4, 0 FROM generate_series('2025-09-29'::date, '2025-09-30'::date, interval '1 day') d;
-      INSERT INTO daily_spend VALUES (3, '2025-10-10', 900, 9), (4, '2025-10-10', 9000, 90);
+      INSERT INTO daily_spend SELECT 3, d::date, 0, 0 FROM generate_series('2025-10-01'::date, '2025-10-12'::date, interval '1 day') d;
+      INSERT INTO daily_spend SELECT 5, d::date, 0, 0 FROM generate_series('2025-09-29'::date, '2025-09-30'::date, interval '1 day') d;
+      UPDATE daily_spend SET spend = 900, conversions = 9 WHERE media_spend_id = 3 AND spend_date = '2025-10-10';
+      INSERT INTO daily_spend VALUES (4, '2025-10-10', 9000, 90);
     `)
   })
+  beforeEach(async () => { await conn.query('BEGIN') })
+  afterEach(async () => { await conn.query('ROLLBACK') })
   afterAll(async () => {
     await conn?.end()
   })
 
-  it('deduplicates first accepted qualifications, aligns scoped spend and isolates the other client', async () => {
+  it('deduplicates first qualifications and supplies all eligible spend and the matched denominator for CPL', async () => {
     const report = await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)
     const scopeId = expect.stringMatching(/^[a-f0-9]{64}$/)
     expect(report).toMatchObject({
       clientId: dealer, ...dates, timezone, crmBasis: 'accepted_lead_qualified_first_per_enquiry',
       current: {
         startDate: '2025-10-06', endDate: '2025-10-12', crm: { status: 'complete', count: 1 },
-        googleAds: { status: 'complete', spend: 70, conversions: 3.5, currency: 'AUD', campaignScopeId: scopeId },
+        googleAds: { status: 'complete', spend: 970, conversions: 12.5, currency: 'AUD', campaignScopeId: scopeId },
         attribution: { status: 'available', matched: 1, denominator: 1, currency: 'AUD', campaignScopeId: scopeId }
       },
       previous: {
@@ -112,10 +119,69 @@ integration('weekly qualified enquiries against PostgreSQL', () => {
     })
   })
 
+  it('keeps the same spend scope when only one week has a campaign match', async () => {
+    await conn.query("UPDATE leads SET campaign_id = '999' WHERE id = 2")
+    const report = await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)
+    expect(report).toMatchObject({
+      current: { googleAds: { status: 'complete', spend: 970 }, attribution: { matched: 1, denominator: 1 } },
+      previous: { googleAds: { status: 'complete', spend: 58 }, attribution: { matched: 0, denominator: 1 } }
+    })
+    expect(report?.current.googleAds?.campaignScopeId).toBe(report?.previous.googleAds?.campaignScopeId)
+  })
+
+  it('allows a paused campaign without daily rows when synced after week close and reconciled', async () => {
+    await conn.query(`
+      INSERT INTO media_spend VALUES (6, '${dealer}', 1, '30', 'Paused campaign', 'google_ads', '2025-10', '2025-10-15Z', 'PAUSED', 25, 1);
+      INSERT INTO daily_spend VALUES (6, '2025-10-02', 25, 1);
+    `)
+    expect(await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)).toMatchObject({
+      current: { googleAds: { status: 'complete', spend: 970, conversions: 12.5 } },
+      previous: { googleAds: { status: 'partial', spend: 83, conversions: 3.5 } }
+    })
+    await conn.query("UPDATE media_spend SET synced_at = '2025-10-10Z' WHERE id = 6")
+    expect(await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)).toMatchObject({
+      current: { googleAds: { status: 'partial', spend: 970 } }
+    })
+    await conn.query("UPDATE media_spend SET synced_at = '2025-10-15Z' WHERE id = 6; DELETE FROM daily_spend WHERE media_spend_id = 6;")
+    expect(await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)).toMatchObject({
+      current: { googleAds: { status: 'partial', spend: 970 } }
+    })
+    await conn.query("UPDATE media_spend SET actual_spend = 0, conversions = 0 WHERE id = 6; DELETE FROM media_spend WHERE id IN (1, 2, 3, 5);")
+    expect(await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)).toMatchObject({
+      current: { googleAds: { status: 'complete', spend: 0, conversions: 0 } },
+      previous: { googleAds: { status: 'complete', spend: 0, conversions: 0 } }
+    })
+  })
+
+  it('marks spend partial when an eligible campaign appears under multiple connections', async () => {
+    await conn.query(`
+      INSERT INTO social_connections VALUES (3, '${dealer}', '300', 'google', 'active', false, '{"currencyCode":"AUD","timeZone":"Australia/Melbourne"}');
+      INSERT INTO media_spend VALUES (6, '${dealer}', 3, '20', 'Ambiguous campaign', 'google_ads', '2025-10', '2025-10-15Z', 'ENABLED', 900, 9);
+      INSERT INTO daily_spend VALUES (6, '2025-10-10', 900, 9);
+    `)
+    expect(await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)).toMatchObject({
+      current: { googleAds: { status: 'partial', spend: 70 } },
+      previous: { googleAds: { status: 'partial', spend: 58 } }
+    })
+  })
+
+  it('marks both positive and zero enquiry counts partial when a qualified deal has no linked lead', async () => {
+    await conn.query(`
+      DELETE FROM lead_status_events WHERE lead_id = 2;
+      INSERT INTO lead_status_events VALUES
+        (NULL, '${dealer}', 'accepted', 'lead_qualified', '2025-10-05 12:59:59Z', 101),
+        (NULL, '${dealer}', 'accepted', 'lead_qualified', '2025-10-05 13:00:00Z', 102);
+    `)
+    expect(await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)).toMatchObject({
+      current: { crm: { status: 'partial', count: 1 }, attribution: { status: 'unavailable' } },
+      previous: { crm: { status: 'partial', count: 0 }, attribution: { status: 'unavailable' } }
+    })
+  })
+
   it('withholds cost evidence for unmatched leads, missing days, unknown alignment and paid-only grants', async () => {
     await conn.query(`INSERT INTO lead_status_events VALUES (5, '${dealer}', 'accepted', 'lead_qualified', '2025-10-07 00:00:00Z');
       DELETE FROM daily_spend WHERE media_spend_id = 1 AND spend_date = '2025-10-10';
-      DELETE FROM media_spend WHERE id = 3;`)
+      DELETE FROM media_spend WHERE campaign_id = '20' AND client_id = '${dealer}';`)
     expect(await getWeeklyQualifiedEnquiries(dealer, dates, timezone, true, now)).toMatchObject({
       current: { crm: { status: 'complete', count: 2 }, googleAds: { status: 'partial', spend: 60 },
         attribution: { status: 'available', matched: 1, denominator: 2 } }

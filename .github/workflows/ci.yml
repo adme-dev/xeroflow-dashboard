@@ -186,6 +186,14 @@ jobs:
         env:
           PIXEL_MEASUREMENT_TEST_DATABASE_URL: postgresql://page_studio_test@127.0.0.1:5432/pixel_measurement_test
 
+      - name: Weekly qualified enquiries PostgreSQL coverage
+        run: |
+          psql postgresql://page_studio_test@127.0.0.1:5432/page_studio_checkpoint_cas_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE weekly_qualified_enquiries_test'
+          pnpm exec vitest run test/integration/weeklyQualifiedEnquiries.database.test.ts --reporter=verbose
+        timeout-minutes: 3
+        env:
+          WEEKLY_REPORT_TEST_DATABASE_URL: postgresql://page_studio_test@127.0.0.1:5432/weekly_qualified_enquiries_test
+
       - name: Video render attempt native PostgreSQL fences
         run: |
           psql postgresql://page_studio_test@127.0.0.1:5432/page_studio_checkpoint_cas_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE video_render_hardening_test'
