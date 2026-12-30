@@ -8,7 +8,7 @@ The pilot binds one verified website, its reporting client and its originating d
 - The existing MCP tool `get_client_default_report` accepts `detail=vehicleSearch`, `clientId`, and inclusive `startDate` and `endDate`. It accepts at most 366 Melbourne calendar days and converts the inclusive end date to the next Melbourne day once. The transport places `{client, detail, vehicleSearch}` in JSON text content.
 - Each read requires a fresh internal reporting identity, current client access and an explicit pilot reader grant for the bound site. Client Portal principals are excluded. MCP emits `VEHICLE_SEARCH_AUTH_EXPIRED` with status 401 or `VEHICLE_SEARCH_PERMISSION_DENIED` with status 403. The client directory preserves the same status distinction with directory-specific codes. An authorized empty or unverified window returns a report with coverage metadata.
 - Local QA uses `VEHICLE_SEARCH_QA=1`, `VEHICLE_SEARCH_QA_READER_IDS` and `VEHICLE_SEARCH_QA_BINDING`. The binding is one JSON object with `siteId`, `clientId`, `dealerId`, `dealerCode`, `hostname` and `clientName`. The listener uses a separate `VEHICLE_SEARCH_QA_DATABASE_URL` on loopback and the disposable `vehicle_search_qa` database. The live database connection is independent of those fixtures.
-- Hosted reads require the exact approved app hostname in `VEHICLE_SEARCH_HOSTED_APP_HOST`, the independently verified tuple in `VEHICLE_SEARCH_HOSTED_BINDING`, a current `VEHICLE_SEARCH_HOSTED_READER_IDS` allowlist and `VEHICLE_SEARCH_HOSTED_READ=1`. An incomplete or conflicting binding leaves the report closed. Hosted reads additionally require the dedicated database binding, a matching immutable grant with reading enabled, and an atomic audit write. Hosted collection has a separate gate.
+- Hosted reads require the exact approved app hostname in `VEHICLE_SEARCH_HOSTED_APP_HOST`, the independently verified tuple in `VEHICLE_SEARCH_HOSTED_BINDING`, a current `VEHICLE_SEARCH_HOSTED_READER_IDS` allowlist and `VEHICLE_SEARCH_HOSTED_READ=1`. An incomplete or conflicting binding leaves the report closed. Hosted reads additionally require the dedicated database connection, a matching immutable grant with reading enabled, and an atomic audit write. Hosted collection has a separate gate.
 
 ## Event contract and counts
 
@@ -51,11 +51,43 @@ Hosted collection is disabled by default. The dedicated POST route is `/api/inte
 
 The exact bytes are signed as `vehicle-search.internal.v1.<timestamp>.<raw JSON bytes>` using the same signature header names as QA. Timestamp skew is bounded to 300 seconds. A retry retains the original bytes and event ID and refreshes its timestamp and signature. The receiver stores opaque event and body digests under the grant scope so a retry cannot mutate event semantics. On an authenticated successful write the response returns `version`, `environment`, `site_id`, `event_id`, `body_sha256` and `status`. The `X-XeroFlow-Receipt-Signature` header contains `v1=<hex HMAC-SHA256>` over `vehicle-search.internal.receipt.v1.<site_id>.<event_id>.<body_sha256>.<status>`. A producer acknowledges its outbox entry only after verifying the receipt. Intake rejects or suppresses replay even when the withdrawal arrives first. Renewed consent requires a different search ID.
 
-Private hosted bindings are `VEHICLE_SEARCH_HOSTED_APP_HOST`, `VEHICLE_SEARCH_HOSTED_BINDING`, `VEHICLE_SEARCH_HOSTED_GRANT_ID`, `VEHICLE_SEARCH_HOSTED_HMAC_SECRET`, `VEHICLE_SEARCH_HOSTED_DB` and `VEHICLE_SEARCH_HOSTED_DB_ROLE`. The dedicated DB role must match the separately provisioned grant row and must have only the scoped permissions needed for the aggregate read, event and withdrawal storage and counters. Keep grant administration and authoritative coverage reconciliation with independent custody. The runtime does not create either. Keep the grant identity stable when rotating secrets so existing claims and tombstones still apply. Reports and receipts share the same pinned site and storage scope. QA rows and credentials are excluded from this path.
+The direct hosted settings are `VEHICLE_SEARCH_HOSTED_APP_HOST`, `VEHICLE_SEARCH_HOSTED_BINDING`, `VEHICLE_SEARCH_HOSTED_GRANT_ID`, `VEHICLE_SEARCH_HOSTED_HMAC_SECRET`, `VEHICLE_SEARCH_HOSTED_DB` and `VEHICLE_SEARCH_HOSTED_DB_ROLE`. The dedicated DB role must match the separately provisioned grant row and must have only the scoped permissions needed for the aggregate read, event and withdrawal storage and counters. Keep grant administration and authoritative coverage reconciliation with independent custody. The runtime does not create either. Keep the grant identity stable when rotating secrets so existing claims and tombstones still apply. Reports and receipts share the same pinned site and storage scope. QA rows and credentials are excluded from this path.
 
 `VEHICLE_SEARCH_HOSTED_INGEST_MODE` defaults to closed. In `active` mode the grant must separately allow collection and withdrawal. In `withdrawals_only` mode ordinary events are paused while withdrawals may finish with the independent withdrawal grant. To roll back collection, revoke the event grant and switch the sender and receiver to withdrawals only. Revoke the read grant or disable `VEHICLE_SEARCH_HOSTED_READ` if visibility also needs to stop. Keep withdrawal open until the authorised operator reconciles pending erasure receipts. For complete isolation, revoke the withdrawal grant and close the intake mode after reconciliation. The database lock serializes grant changes with in-flight work. Keep tombstones and scoped digests through rollback. Record grant transitions and verify least-privilege role and binding ownership before enabling anything.
 
 Authenticated site-scoped intake outcomes, pause decisions and successful authorized reads increment coarse UTC-day counters in the same transaction. Audit records exclude staff IDs, request bodies, search IDs, event IDs and signatures. Invalid signatures and foreign scope cannot write counters. Any failure to persist an accepted mutation and its audit leaves no success receipt. This counter is operational evidence and is not an authoritative coverage watermark.
+
+### Configure within the existing Pages binding budget
+
+Merge this `vehicleSearchHosted` section into the existing `MCP_SUITE_CONFIG` JSON object in `[env.production.vars]` of the release's `wrangler.toml`. The guarded Pages deploy supplies the plaintext variable from that source. Preserve the other sections and suite flags. Replace each placeholder with the independently verified pilot value.
+
+```json
+{
+  "vehicleSearchHosted": {
+    "appHost": "<approved private app host>",
+    "binding": {
+      "siteId": "<tracking site UUID>",
+      "clientId": "<XeroFlow client UUID>",
+      "dealerId": "<DriveAgent dealer UUID>",
+      "dealerCode": "<DriveAgent dealer code>",
+      "hostname": "<verified dealer hostname>",
+      "clientName": "<reporting client name>"
+    },
+    "grantId": "<hosted grant UUID>",
+    "dbRole": "<dedicated PostgreSQL role>",
+    "db": "secretBundle",
+    "ingestMode": "withdrawals_only",
+    "read": "1",
+    "readerIds": "<approved internal reader UUID>,<another approved reader UUID>"
+  }
+}
+```
+
+The equivalent keys inside `vehicleSearchHosted` are `VEHICLE_SEARCH_HOSTED_APP_HOST`, `VEHICLE_SEARCH_HOSTED_BINDING`, `VEHICLE_SEARCH_HOSTED_GRANT_ID`, `VEHICLE_SEARCH_HOSTED_DB_ROLE`, `VEHICLE_SEARCH_HOSTED_DB`, `VEHICLE_SEARCH_HOSTED_INGEST_MODE`, `VEHICLE_SEARCH_HOSTED_READ` and `VEHICLE_SEARCH_HOSTED_READER_IDS`. The exact env-key spelling wins within the JSON if both spellings are present. An existing top-level Pages binding takes precedence even when empty or invalid. Use strings for `read` and `ingestMode`, and a comma-separated string for `readerIds`. Omit `read` or `ingestMode` to keep the corresponding gate closed when there is no direct override.
+
+Merge `"vehicleSearchHosted": { "hmacSecret": "<dedicated collector secret>", "databaseUrl": "<dedicated PostgreSQL URL>" }` into the existing encrypted Pages binding `XEROFLOW_ROOFTOP_PREVIEW_GRANTS`, preserving every rooftop entry. Use the same independently generated collector secret on the sender, with at least 32 UTF-8 bytes. `VEHICLE_SEARCH_HOSTED_HMAC_SECRET` still overrides this field when directly bound. Intake stays closed if the winning secret is missing or invalid. Keep credentials in the encrypted binding.
+
+With `db` set to `secretBundle`, supply the dedicated role's `postgresql://` URL in `databaseUrl` with credentials, a database name and exactly `?sslmode=verify-full`. If a dedicated Hyperdrive object is already bound under a different name, `db` can instead name that binding. The direct `VEHICLE_SEARCH_HOSTED_DB` object still takes precedence. The database grant continues to verify the connected role. Confirm hosted connectivity and grant readback before enabling collection or reads.
 
 ## Disposable retest
 
