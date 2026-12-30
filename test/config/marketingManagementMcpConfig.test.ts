@@ -23,7 +23,24 @@ describe('marketing management MCP production configuration', () => {
 
   it('replaces three production suite variables with one exact compact configuration', () => {
     const vars = config.env.production.vars
-    expect(JSON.parse(vars.MCP_SUITE_CONFIG)).toEqual(intended)
+    const { vehicleSearchHosted, ...suiteFlags } = JSON.parse(vars.MCP_SUITE_CONFIG)
+    expect(suiteFlags).toEqual(intended)
+    expect(vehicleSearchHosted).toMatchObject({
+      appHost: 'app.xeroflow.io',
+      db: 'secretBundle',
+      dbRole: 'vehicle_search_hosted_nmg',
+      ingestMode: 'withdrawals_only',
+      read: '1',
+      binding: {
+        dealerCode: 'group-northern-motor-group',
+        hostname: 'www.northernmotorgroup.com.au'
+      }
+    })
+    expect(vehicleSearchHosted.readerIds.split(',')).toEqual([
+      '6a5d2e15-315c-4790-b64e-5e3e17001c8e',
+      'e6f47bf3-591c-4f70-874c-a98a42f006e3',
+      '1e022611-ac76-4fcd-b683-a34d86b38a6e'
+    ])
     for (const name of ['MCP_GEN_TOOLS_ENABLED', 'MCP_VIDEO_TOOLS_ENABLED', 'MCP_BANNER_TOOLS_ENABLED']) {
       expect(vars).not.toHaveProperty(name)
     }
