@@ -341,7 +341,7 @@ MCP_WORKER_ORIGIN = "https://mcp-server.adme-dev.workers.dev"
 # Compact suite flags replace three legacy production variables, saving two binding slots.
 # Staff permissions, grants, signed write scope and provider readiness still gate each operation.
 # Exact values/precedence and activation checks: docs/runbooks/marketing-management-config.md.
-MCP_SUITE_CONFIG = '{"generation":true,"writes":true,"financial":false,"video":true,"videoGeneration":false,"banners":true,"feeds":true,"googleAdsRead":true,"googleAdsWrite":true,"googleAdsAutomation":false,"googleAdsDestructive":false}'
+MCP_SUITE_CONFIG = '{"generation":true,"writes":true,"financial":false,"video":true,"videoGeneration":false,"banners":true,"feeds":true,"googleAdsRead":true,"googleAdsWrite":true,"googleAdsAutomation":false,"googleAdsDestructive":false,"vehicleSearchHosted":{"appHost":"app.xeroflow.io","binding":{"siteId":"aa995289-d31e-49a7-8120-47f2303ce085","clientId":"efd1e1c6-f227-4b2f-b36d-19880bdba0e0","dealerId":"9cdfd1ac-7a85-4af2-867f-ddf4246ffbf8","dealerCode":"group-northern-motor-group","hostname":"www.northernmotorgroup.com.au","clientName":"Northern Motor Group"},"grantId":"c1a7af90-f6c3-4a3f-8202-f7c81572db34","dbRole":"vehicle_search_hosted_nmg","db":"secretBundle","ingestMode":"withdrawals_only","read":"1","readerIds":"6a5d2e15-315c-4790-b64e-5e3e17001c8e,e6f47bf3-591c-4f70-874c-a98a42f006e3,1e022611-ac76-4fcd-b683-a34d86b38a6e"}}'
 # CRM search release environment is used by the preview isolation adapter,
 # not the Pages runtime. Omit its production binding to stay within Cloudflare's limit.
 PAGE_STUDIO_RELEASE_ENVIRONMENT = "production"
