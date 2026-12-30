@@ -56,9 +56,8 @@ function parseSuiteConfig(raw: unknown): Partial<McpSuiteFlags> {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
     const flags: Partial<McpSuiteFlags> = {}
     for (const [key, enabled] of Object.entries(value)) {
-      // Nested ads-governance switches share this compact variable (Pages text-binding cap) but are
-      // never suite flags; server/utils/adsGovernance/config.ts parses them on its own, fail closed.
-      if (key === ADS_GOVERNANCE_COMPACT_KEY) continue
+      // Ads governance and vehicle search validate their own sections of the compact variable.
+      if (key === ADS_GOVERNANCE_COMPACT_KEY || key === 'vehicleSearchHosted') continue
       const known = Object.prototype.hasOwnProperty.call(SUITE_BINDINGS, key)
         || (COMPACT_ONLY_SUITE_FLAGS as readonly string[]).includes(key)
       if (!known || typeof enabled !== 'boolean') return {}
